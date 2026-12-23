@@ -28,6 +28,8 @@ MObject MLSDeformerNode::aNormaliseWeight;
 MObject MLSDeformerNode::aAreaWeighted;
 MObject MLSDeformerNode::aNeighbourWeighting;
 MObject MLSDeformerNode::aPositiveWeight;
+MObject MLSDeformerNode::aWeightSmoothness;
+MObject MLSDeformerNode::aAlgorithmVersion;
 MObject MLSDeformerNode::aCtlPoints;
 MObject MLSDeformerNode::aInitCtlPoints;
 MObject MLSDeformerNode::aRecompMLS;
@@ -60,6 +62,9 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
     bool areaWeighted = data.inputValue(aAreaWeighted).asBool();
     double effectRadius = std::max(data.inputValue(aEffectRadius).asDouble(), 1e-8);
     double normExponent = data.inputValue(aNormExponent).asDouble();
+    double weightSmoothness = std::max(0.0, data.inputValue(aWeightSmoothness).asDouble());
+    short algorithmVersion = data.inputValue(aAlgorithmVersion).asShort();
+    const bool modern = (algorithmVersion >= 1);
     bool poisson = data.inputValue(aPoisson).asBool();
     short tetMode = data.inputValue(aTetMode).asShort();
     short constraintMode = data.inputValue(aConstraintMode).asShort();
@@ -85,6 +90,7 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
     Distance& D = gs.D;
     Laplacian& mesh = gs.mesh;
     auto& w = gs.w;
+    auto& mlsCoverage = gs.mlsCoverage;
     auto& prevCtlIndices = gs.prevCtlIndices;
     MMatrix& prevLocalToWorld = gs.prevLocalToWorld;
     int& numPrb = gs.numPrb;
@@ -151,8 +157,6 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
 
     bool recompARAP = (gs.appliedArapGen != arapGen) || probesChanged || transformChanged;
     bool recompMLS = (gs.appliedMlsGen != mlsGen) || probesChanged || transformChanged;
-    if (recompARAP) gs.appliedArapGen = arapGen;
-    if (recompMLS) gs.appliedMlsGen = mlsGen;
 
     int num = numPts;
     if (poisson) {
@@ -184,7 +188,7 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
         MArrayDataHandle hCtlWeight = data.inputArrayValue(aCtlWeight);
         std::vector<double> ctlWeight(numPrb, 1.0);
         for (int i = 0; i < numPrb; i++) {
-            ctlWeight[i] = readDoubleElementOrDefault(hCtlWeight, activeIndices[i], 1.0);
+            ctlWeight[i] = std::max(0.0, readDoubleElementOrDefault(hCtlWeight, activeIndices[i], 1.0));
         }
 
         D.setNum(numPrb, numPts, poisson ? mesh.numTet : 0);
@@ -197,19 +201,64 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
 
         const std::vector<std::vector<double>>& dist = poisson ? D.distTet : D.distPts;
 
+        std::vector<double> sigmaPts, sigmaTet;
+        Distance::computeSofteningRadii(pts, initCtlPoints, weightSmoothness, sigmaPts);
+        if (poisson) {
+            Distance::computeSofteningRadii(tetCenter, initCtlPoints, weightSmoothness, sigmaTet);
+        }
+        const std::vector<double>& sigmaDist = poisson ? sigmaTet : sigmaPts;
+
         if (poisson && recompARAP) {
             double constraintWeight = data.inputValue(aConstraintWeight).asDouble();
-            constraint.resize(numPrb);
-            for (int i = 0; i < numPrb; i++) {
-                constraint[i] = T(i, D.closestPts[i], constraintWeight * ctlWeight[i]);
-            }
+            constraint.clear();
             if (constraintMode == CONSTRAINT_NEIGHBOUR) {
                 double constraintRadius = std::max(data.inputValue(aConstraintRadius).asDouble(), 1e-8);
                 for (int i = 0; i < numPrb; i++) {
-                    for (int j = 0; j < numPts; j++) {
-                        if (D.distPts[i][j] < constraintRadius) {
-                            constraint.push_back(T(i, j, constraintWeight * ctlWeight[i] * std::pow((constraintRadius - D.distPts[i][j]) / constraintRadius, normExponent)));
+                    const int cp = D.closestPts[i];
+                    if (cp < 0) continue;
+                    double targetSum = constraintWeight * ctlWeight[i];
+                    if (!modern) {
+                        bool any = false;
+                        for (int j = 0; j < numPts; j++) {
+                            if (D.distPts[i][j] <= constraintRadius) {
+                                double wv = targetSum * std::pow(1.0 - D.distPts[i][j] / constraintRadius, normExponent);
+                                constraint.push_back(T(i, j, wv));
+                                any = true;
+                            }
                         }
+                        if (!any) {
+                            constraint.push_back(T(i, cp, targetSum));
+                        }
+                        continue;
+                    }
+                    double d_min = D.distPts[i][cp];
+                    double r_sq = constraintRadius * constraintRadius;
+                    std::vector<std::pair<int, double>> patch;
+                    double patchSum = 0.0;
+                    for (int j = 0; j < numPts; j++) {
+                        double d = D.distPts[i][j];
+                        double d2_ex = std::max(0.0, d * d - d_min * d_min);
+                        if (d2_ex <= r_sq) {
+                            double q = 1.0 - d2_ex / r_sq;
+                            double phi = q * q;
+                            if (phi > 1e-12) {
+                                patch.push_back(std::make_pair(j, phi));
+                                patchSum += phi;
+                            }
+                        }
+                    }
+                    if (patch.empty() || patchSum <= 1e-12) {
+                        constraint.push_back(T(i, cp, targetSum));
+                    } else {
+                        for (size_t k = 0; k < patch.size(); ++k) {
+                            constraint.push_back(T(i, patch[k].first, targetSum * (patch[k].second / patchSum)));
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < numPrb; i++) {
+                    if (D.closestPts[i] >= 0) {
+                        constraint.push_back(T(i, D.closestPts[i], constraintWeight * ctlWeight[i]));
                     }
                 }
             }
@@ -221,9 +270,11 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
             }
             isError = mesh.ARAPprecompute();
             if (isError > 0) return MS::kFailure;
+            gs.appliedArapGen = arapGen;
         }
 
         w.resize(num);
+        mlsCoverage.assign(num, 1.0);
         for (int j = 0; j < num; j++) {
             w[j].assign(numPrb, 0.0);
         }
@@ -231,16 +282,38 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
         if (weightMode == WM_INV_DISTANCE) {
             for (int j = 0; j < num; j++) {
                 for (int i = 0; i < numPrb; i++) {
-                    double d = std::max(dist[i][j], 1e-8);
+                    double d = std::sqrt(dist[i][j] * dist[i][j] + sigmaDist[i] * sigmaDist[i]);
+                    d = std::max(d, 1e-8);
                     w[j][i] = ctlWeight[i] / std::pow(d, normExponent);
                 }
             }
         } else if (weightMode == WM_CUTOFF_DISTANCE) {
+            const double p_exp = std::max(normExponent, 0.1);
+            const std::vector<double> ones(numPrb, 1.0);
+            std::vector<double> phiRow(numPrb, 0.0);
             for (int j = 0; j < num; j++) {
                 for (int i = 0; i < numPrb; i++) {
-                    w[j][i] = (dist[i][j] > effectRadius)
-                        ? 1e-12
-                        : ctlWeight[i] * std::pow((effectRadius - dist[i][j]) / effectRadius, normExponent);
+                    if (dist[i][j] >= effectRadius) {
+                        phiRow[i] = 0.0;
+                        w[j][i] = 1e-12;
+                    } else {
+                        double u = dist[i][j] / effectRadius;
+                        double phi = modern ? std::pow(1.0 - u * u, p_exp) : std::pow(1.0 - u, p_exp);
+                        phiRow[i] = phi;
+                        w[j][i] = 1e-12 + ctlWeight[i] * phi;
+                    }
+                }
+                if (modern) {
+                    std::vector<double> tmpW;
+                    mlsCoverage[j] = Distance::normaliseCoverage(NM_LINEAR, phiRow, ctlWeight, ones, tmpW);
+                }
+            }
+        } else if (weightMode == WM_GAUSSIAN) {
+            const double g_exp = 2.0 * std::max(normExponent * 0.5, 0.1);
+            for (int j = 0; j < num; j++) {
+                for (int i = 0; i < numPrb; i++) {
+                    double u = dist[i][j] / effectRadius;
+                    w[j][i] = 1e-12 + ctlWeight[i] * std::exp(-g_exp * u * u);
                 }
             }
         } else if (weightMode & WM_HARMONIC) {
@@ -248,16 +321,45 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
             int hdim = makeFaceTet(data, input, inputGeom, mIndex, pts, harmonicWeighting.tetList, harmonicWeighting.tetMatrix, harmonicWeighting.tetWeight);
             if (hdim <= 0) return MS::kFailure;
             harmonicWeighting.numTet = static_cast<int>(harmonicWeighting.tetList.size() / 4);
-            std::vector<T> weightConstraint(numPrb);
+            std::vector<T> weightConstraint;
+            bool useNbrBand = data.inputValue(aNeighbourWeighting).asBool();
             for (int i = 0; i < numPrb; i++) {
-                weightConstraint[i] = T(i, D.closestPts[i], ctlWeight[i]);
-            }
-            if (data.inputValue(aNeighbourWeighting).asBool()) {
-                for (int i = 0; i < numPrb; i++) {
-                    for (int j = 0; j < numPts; j++) {
-                        if (D.distPts[i][j] < effectRadius) {
-                            weightConstraint.push_back(T(i, j, ctlWeight[i]));
+                const int cp = D.closestPts[i];
+                if (cp < 0) continue;
+                double d_min = D.distPts[i][cp];
+                if (!modern) {
+                    if (useNbrBand && effectRadius > 1e-12) {
+                        for (int j = 0; j < numPts; j++) {
+                            if (D.distPts[i][j] <= effectRadius) {
+                                weightConstraint.push_back(T(i, j, ctlWeight[i]));
+                            }
                         }
+                    } else {
+                        weightConstraint.push_back(T(i, cp, ctlWeight[i]));
+                    }
+                    continue;
+                }
+                double r_band = useNbrBand ? std::max(effectRadius, 1e-8) : std::max(sigmaPts[i], 1e-8);
+                double r_sq = r_band * r_band;
+                std::vector<std::pair<int, double>> patch;
+                double patchSum = 0.0;
+                for (int j = 0; j < numPts; j++) {
+                    double d = D.distPts[i][j];
+                    double d2_ex = std::max(0.0, d * d - d_min * d_min);
+                    if (d2_ex <= r_sq) {
+                        double q = 1.0 - d2_ex / r_sq;
+                        double w_pin = q * q;
+                        if (w_pin > 1e-12) {
+                            patch.push_back(std::make_pair(j, w_pin));
+                            patchSum += w_pin;
+                        }
+                    }
+                }
+                if (patch.empty() || patchSum <= 1e-12) {
+                    weightConstraint.push_back(T(i, cp, ctlWeight[i]));
+                } else {
+                    for (size_t k = 0; k < patch.size(); ++k) {
+                        weightConstraint.push_back(T(i, patch[k].first, ctlWeight[i] * (patch[k].second / patchSum)));
                     }
                 }
             }
@@ -266,15 +368,15 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
             harmonicWeighting.constraintVal.resize(numWC, numPrb);
             harmonicWeighting.constraintVal.setZero();
             for (int i = 0; i < numWC; i++) {
-                harmonicWeighting.constraintVal(i, weightConstraint[i].row()) = weightConstraint[i].value();
+                harmonicWeighting.constraintVal(i, weightConstraint[i].row()) = 1.0;
                 harmonicWeighting.constraintWeight[i] = std::make_pair(weightConstraint[i].col(), weightConstraint[i].value());
             }
             if (!areaWeighted) {
                 harmonicWeighting.tetWeight.assign(harmonicWeighting.numTet, 1.0);
             }
             harmonicWeighting.dim = numPts;
-            isError = harmonicWeighting.cotanPrecompute();
-            if (isError > 0) return MS::kFailure;
+            int wErr = harmonicWeighting.cotanPrecompute(areaWeighted);
+            if (wErr > 0) return MS::kFailure;
             harmonicWeighting.harmonicSolve();
             if (poisson) {
                 std::vector<std::vector<double>> w_tet(numPrb);
@@ -340,6 +442,8 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
             PPI[j] = U * ev_inv.asDiagonal() * U.transpose();
             Pnull[j] = U * ev_null.asDiagonal() * U.transpose();
         }
+        gs.appliedMlsGen = mlsGen;
+        if (!poisson) gs.appliedArapGen = arapGen;
     }
 
     if (isError > 0) {
@@ -367,7 +471,8 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
                     M *= svd.singularValues()[0] / trPP[j];
                 } else {
                     Matrix3d sgn = Matrix3d::Identity();
-                    if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0 && (MLSMode & MLS_POSITIVE_DET)) {
+                    const bool coplanar = (svd.singularValues()[2] < 1e-7 * svd.singularValues()[0]);
+                    if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0 && ((MLSMode & MLS_POSITIVE_DET) || coplanar)) {
                         sgn(2, 2) = -1.0;
                     }
                     M = svd.matrixU() * sgn * svd.matrixV().transpose();
@@ -379,7 +484,8 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
                     M = rotationFromRank1SVD(svd.matrixU().col(0), svd.matrixV().col(0));
                 } else {
                     Matrix3d sgn = Matrix3d::Identity();
-                    if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0 && (MLSMode & MLS_POSITIVE_DET)) {
+                    const bool coplanar = (svd.singularValues()[2] < 1e-7 * svd.singularValues()[0]);
+                    if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0 && ((MLSMode & MLS_POSITIVE_DET) || coplanar)) {
                         sgn(2, 2) = -1.0;
                     }
                     M = svd.matrixU() * sgn * svd.matrixV().transpose();
@@ -391,7 +497,12 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
         }
         // Row-vector action: (x - icenter) * M + center
         RowVector3d trans = center.transpose() - icenter[j].transpose() * M;
-        A[j] = pad(M, trans.transpose());
+        Matrix4d Aj = pad(M, trans.transpose());
+        const double cov = (modern && j < static_cast<int>(mlsCoverage.size())) ? mlsCoverage[j] : 1.0;
+        if (cov < 1.0) {
+            Aj = (1.0 - cov) * Matrix4d::Identity() + cov * Aj;
+        }
+        A[j] = Aj;
     }
 
     if (poisson) {
@@ -417,7 +528,12 @@ MStatus MLSDeformerNode::deform(MDataBlock& data, MItGeometry& itGeo, const MMat
                     Matrix3d S, R, newS, newR;
                     polarHigham(A[i].block<3, 3>(0, 0), S, R);
                     polarHigham((mesh.tetMatrixInverse[i] * Q[i]).block<3, 3>(0, 0), newS, newR);
-                    A[i].block<3, 3>(0, 0) = S * newR;
+                    const Matrix3d Mold = A[i].block<3, 3>(0, 0);
+                    const Matrix3d Mnew = S * newR;
+                    if (modern && i < static_cast<int>(tetCenter.size())) {
+                        A[i].block<1, 3>(3, 0) += tetCenter[i].transpose() * (Mold - Mnew);
+                    }
+                    A[i].block<3, 3>(0, 0) = Mnew;
                 }
             }
         }
@@ -478,14 +594,14 @@ MStatus MLSDeformerNode::initialize() {
     attributeAffects(aNormaliseWeight, outputGeom);
     attributeAffects(aNormaliseWeight, aRecompMLS);
 
-    aAreaWeighted = nAttr.create("areaWeighted", "aw", MFnNumericData::kBoolean, false);
+    aAreaWeighted = nAttr.create("areaWeighted", "aw", MFnNumericData::kBoolean, true);
     nAttr.setStorable(true);
     addAttribute(aAreaWeighted);
     attributeAffects(aAreaWeighted, outputGeom);
     attributeAffects(aAreaWeighted, aRecompMLS);
     attributeAffects(aAreaWeighted, aRecompARAP);
 
-    aPositiveWeight = nAttr.create("positiveWeight", "posw", MFnNumericData::kBoolean, false);
+    aPositiveWeight = nAttr.create("positiveWeight", "posw", MFnNumericData::kBoolean, true);
     nAttr.setStorable(true);
     addAttribute(aPositiveWeight);
     attributeAffects(aPositiveWeight, outputGeom);
@@ -494,6 +610,7 @@ MStatus MLSDeformerNode::initialize() {
     aWeightMode = eAttr.create("weightMode", "wtm", WM_INV_DISTANCE);
     eAttr.addField("inverse", WM_INV_DISTANCE);
     eAttr.addField("cut-off", WM_CUTOFF_DISTANCE);
+    eAttr.addField("gaussian", WM_GAUSSIAN);
     eAttr.addField("harmonic-cotan", WM_HARMONIC_COTAN);
     eAttr.setStorable(true);
     addAttribute(aWeightMode);
@@ -513,6 +630,25 @@ MStatus MLSDeformerNode::initialize() {
     attributeAffects(aNormExponent, outputGeom);
     attributeAffects(aNormExponent, aRecompMLS);
     attributeAffects(aNormExponent, aRecompARAP);
+
+    aWeightSmoothness = nAttr.create("weightSmoothness", "wsm", MFnNumericData::kDouble, 0.30);
+    nAttr.setMin(0.0);
+    nAttr.setMax(5.0);
+    nAttr.setKeyable(true);
+    nAttr.setStorable(true);
+    addAttribute(aWeightSmoothness);
+    attributeAffects(aWeightSmoothness, outputGeom);
+    attributeAffects(aWeightSmoothness, aRecompMLS);
+
+    aAlgorithmVersion = nAttr.create("algorithmVersion", "algv", MFnNumericData::kShort, 1);
+    nAttr.setMin(0);
+    nAttr.setMax(1);
+    nAttr.setStorable(true);
+    nAttr.setKeyable(false);
+    addAttribute(aAlgorithmVersion);
+    attributeAffects(aAlgorithmVersion, outputGeom);
+    attributeAffects(aAlgorithmVersion, aRecompMLS);
+    attributeAffects(aAlgorithmVersion, aRecompARAP);
 
     aNeighbourWeighting = nAttr.create("neighbourWeighting", "nghbrw", MFnNumericData::kBoolean, false);
     nAttr.setStorable(true);
@@ -563,13 +699,13 @@ MStatus MLSDeformerNode::initialize() {
     attributeAffects(aTetMode, aRecompARAP);
     attributeAffects(aTetMode, aRecompMLS);
 
-    aIteration = nAttr.create("iteration", "it", MFnNumericData::kShort, 1);
+    aIteration = nAttr.create("iteration", "it", MFnNumericData::kShort, 3);
     nAttr.setMin(1);
     nAttr.setStorable(true);
     addAttribute(aIteration);
     attributeAffects(aIteration, outputGeom);
 
-    aConstraintMode = eAttr.create("constraintMode", "ctm", CONSTRAINT_CLOSEST);
+    aConstraintMode = eAttr.create("constraintMode", "ctm", CONSTRAINT_NEIGHBOUR);
     eAttr.addField("neighbour", CONSTRAINT_NEIGHBOUR);
     eAttr.addField("closestPt", CONSTRAINT_CLOSEST);
     eAttr.setStorable(true);
@@ -578,7 +714,7 @@ MStatus MLSDeformerNode::initialize() {
     attributeAffects(aConstraintMode, aRecompMLS);
     attributeAffects(aConstraintMode, aRecompARAP);
 
-    aConstraintWeight = nAttr.create("constraintWeight", "cw", MFnNumericData::kDouble, 1e-10);
+    aConstraintWeight = nAttr.create("constraintWeight", "cw", MFnNumericData::kDouble, 0.02);
     nAttr.setStorable(true);
     addAttribute(aConstraintWeight);
     attributeAffects(aConstraintWeight, outputGeom);
@@ -593,7 +729,6 @@ MStatus MLSDeformerNode::initialize() {
     attributeAffects(aConstraintRadius, aRecompMLS);
     attributeAffects(aConstraintRadius, aRecompARAP);
 
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer PoissonMLS weights;");
     return MS::kSuccess;
 }
 
@@ -604,6 +739,7 @@ MStatus initializePlugin(MObject obj) {
                                  MLSDeformerNode::creator, MLSDeformerNode::initialize,
                                  MPxNode::kDeformerNode);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer PoissonMLS weights;");
     return status;
 }
 

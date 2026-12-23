@@ -48,6 +48,8 @@ public:
     static MObject aAreaWeighted;
     static MObject aNeighbourWeighting;
     static MObject aPositiveWeight;
+    static MObject aWeightSmoothness;
+    static MObject aAlgorithmVersion;
     static MObject aCtlPoints;
     static MObject aInitCtlPoints;
     static MObject aRecompMLS;
@@ -71,6 +73,7 @@ private:
         Distance D;
         Laplacian mesh;
         std::vector<std::vector<double>> w;
+        std::vector<double> mlsCoverage;
         std::vector<unsigned int> prevCtlIndices;
         MMatrix prevLocalToWorld;
         int numPrb = 0;
