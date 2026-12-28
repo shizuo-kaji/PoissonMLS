@@ -9,6 +9,9 @@ Handles 1, 2, 3, or coplanar control points cleanly via nullspace-preserving pse
   <img src="docs/soldier-deformed.jpg" alt="Soldier deformed" width="48%">
 </p>
 
+> **Related interactive browser demos:** Try related mesh deformation, Lie-theoretic affine blending, and ARAP methods in the browser (no Maya required):
+> [pose-studio](https://shizuo-kaji.github.io/pose-studio/) (mesh deformation, pose interpolation, point-cloud blending), [liemorph](https://shizuo-kaji.github.io/liemorph/) (2D ARAP deformation and shape interpolation), and [AffineLib](https://shizuo-kaji.github.io/AffineLib/) (3D affine blending).
+
 ## Installation & Usage / 導入と使い方
 
 1. Download [**`PoissonMLS-all-platforms.zip`**](https://github.com/shizuo-kaji/PoissonMLS/releases/latest/download/PoissonMLS-all-platforms.zip) from [GitHub Releases](https://github.com/shizuo-kaji/PoissonMLS/releases/latest).
